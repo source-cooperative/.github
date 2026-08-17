@@ -4,21 +4,27 @@ on:
   workflow_call:
     inputs:
       output_dir:
+        description: Directory the build writes static assets to.
         type: string
         default: dist
       build_command:
+        description: Build command. Empty runs `<package manager> run build`.
         type: string
         default: ""
       node_version:
+        description: Node version to build with.
         type: string
         default: "22"
       compatibility_date:
+        description: Workers runtime compatibility date for the preview Worker.
         type: string
         default: "2026-08-01"
     secrets:
       CLOUDFLARE_API_TOKEN:
+        description: "Needs Workers Scripts: Edit — covers both deploy and delete."
         required: true
       CLOUDFLARE_ACCOUNT_ID:
+        description: Cloudflare account the preview Worker is published to.
         required: true
 
 env:
