@@ -92,8 +92,8 @@ improvements there stay cheap to pull in.
 ## Cloudflare Preview
 
 [`cloudflare-preview.yml`](.github/workflows/cloudflare-preview.yml) builds a
-static site, publishes it as a per-PR Worker on a `*.workers.dev` URL, comments
-the link on the pull request, and **deletes that Worker when the PR closes**.
+static site, publishes it as a per-PR Worker on a `*.workers.dev` URL, and
+comments the link on the pull request.
 
 Add it by picking the "Cloudflare Preview" starter workflow under **Actions →
 New workflow**, or by copying this in:
@@ -104,9 +104,7 @@ name: Cloudflare Preview
 
 on:
   pull_request:
-    # `closed` is required — it is what triggers teardown. Without it, preview
-    # Workers are never deleted.
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
 
 jobs:
   preview:
@@ -121,10 +119,12 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 ```
 
-Deploy and teardown live in one workflow deliberately. The per-PR Worker name
-is a contract between them; split across two workflows the convention gets
-defined twice, and when it drifts the failure is silent — teardown deletes a
-name that does not exist, exits clean, and orphaned Workers accumulate.
+### Previews are not torn down
+
+There is no cleanup job. Preview Workers stay until deleted by hand.
+
+The free plan caps an account at 100 Workers, so this is only fine while
+preview volume is low — which it is today. Revisit if that stops being true.
 
 ### Inputs
 
@@ -133,34 +133,50 @@ All optional, passed under `with:`:
 - `output_dir` (default `dist`) — directory the build writes static assets to.
   The SvelteKit viewers use `build`.
 - `build_command` — defaults to `<package manager> run build`. The package
-  manager is detected from the lockfile, so callers with either `pnpm-lock.yaml`
-  or `package-lock.json` need not declare anything.
+  manager is detected from the lockfile, so callers with either
+  `pnpm-lock.yaml` or `package-lock.json` need not declare anything.
 - `node_version` (default `22`).
-- `compatibility_date` (default `2026-08-01`) — Workers runtime compatibility
-  date for the preview Worker.
+- `compatibility_date` (default `2026-08-01`).
 
 ### Base paths
 
-Previews are served from the root of a `workers.dev` hostname, not a repo
-subpath. A site built for GitHub Pages with a hardcoded `base` of `/<repo>/`
-will deploy but load nothing — every asset 404s. Build root-relative for
-previews; if the repo also deploys to Pages, gate the subpath on an env var set
-only by the Pages workflow (see `zarr-viewer`'s `BASE_PATH`).
+Previews serve from the root of a `workers.dev` hostname, not a repo subpath.
+A site built for GitHub Pages with a hardcoded `base` of `/<repo>/` deploys
+fine and then loads nothing — every asset 404s, which reads as a broken preview
+rather than a config error. Default the base to `/` and set the subpath only in
+the GitHub Pages workflow, the way `zarr-viewer` and `cog-viewer` do with
+`BASE_PATH`.
 
 ### Cloudflare setup
 
-**None per repo.** `wrangler deploy` creates the Worker on first run; there is
-nothing to pre-create in the dashboard. That is the advantage over Pages git
-integration, where connecting each repo is an interactive authorization that
-cannot be scripted — and which gives no teardown.
+**None per repo.** The first run creates the Worker.
 
-Account-level, once:
+Account-level, once: a registered `workers.dev` subdomain,
+`CLOUDFLARE_API_TOKEN` with **Workers Scripts: Edit**, and
+`CLOUDFLARE_ACCOUNT_ID`.
 
-1. A registered `workers.dev` subdomain.
-2. `CLOUDFLARE_API_TOKEN` with **Workers Scripts: Edit** — covers both the
-   deploy and the delete on teardown.
-3. `CLOUDFLARE_ACCOUNT_ID`.
+### Blast radius
 
-Both belong at the org level so every repo can map them. Note that per-PR
-Workers count against the account's Worker limit; teardown is what keeps that
-bounded.
+Cloudflare API token permissions are account-level: `Workers Scripts: Edit`
+applies to every Worker in the account, there is no per-script scoping, and
+Edit includes delete. A preview token in the production account could delete
+`source-data-proxy`.
+
+Mitigations, in order of value:
+
+1. A Cloudflare account dedicated to previews — the only hard boundary, and
+   free. Alternatively a token scoped to **Cloudflare Pages: Edit** only, which
+   structurally cannot touch Workers.
+2. Scope the org secrets to selected repositories rather than all.
+3. Never put the credentials in a workflow- or job-level `env:` block — that
+   exposes them to `install` and `build`, where any postinstall script or
+   transitive dependency can read them. They are set on the wrangler step only.
+
+Note that step-scoping narrows exposure but is not a boundary *within* a job: a
+malicious postinstall in the same runner can poison `node_modules/.bin/wrangler`
+or `$GITHUB_ENV` without ever seeing the token. The durable fix is splitting
+build (no secrets) from deploy (artifact plus a pinned action, never repo code).
+
+GitHub does not pass secrets to `pull_request` runs from forks, so an outside
+contributor's PR cannot read them. The exposure is to anyone with write access
+to a repo that can see the secret, and to that repo's dependency tree.
