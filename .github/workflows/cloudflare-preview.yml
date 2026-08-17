@@ -21,7 +21,7 @@ on:
         default: "2026-08-01"
     secrets:
       CLOUDFLARE_API_TOKEN:
-        description: "Needs Workers Scripts: Edit — covers both deploy and delete."
+        description: "Needs Workers Scripts: Edit."
         required: true
       CLOUDFLARE_ACCOUNT_ID:
         description: Cloudflare account the preview Worker is published to.
@@ -98,17 +98,3 @@ jobs:
             🚀 Preview deployed to ${{ steps.deploy.outputs.url }}
 
             * Commit: ${{ github.sha }}
-
-  cleanup:
-    if: github.event.action == 'closed'
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          name="${WORKER//./-}"
-          # Never delete anything that is not a preview.
-          printf '%s' "$name" | grep -qE '^[a-z0-9-]+-pr-[0-9]+$' \
-            || { echo "::error::refusing to delete '$name'"; exit 1; }
-          npx wrangler@4 delete --name "$name" --force || true
