@@ -1,12 +1,12 @@
 # Reusable Cloudflare preview deployment: builds a static site and publishes it
-# as a per-PR Worker, then deletes that Worker when the PR closes.
+# as a new *version* of one long-lived Worker per repo, reachable at a stable
+# per-PR alias URL.
 #
-# Call from any repo (see the README for the full caller). The caller's trigger
-# MUST include `closed`, or previews are never torn down:
+# Call from any repo (see the README for the full caller):
 #
 #   on:
 #     pull_request:
-#       types: [opened, synchronize, reopened, closed]
+#       types: [opened, synchronize, reopened]
 #
 #   jobs:
 #     preview:
@@ -18,22 +18,29 @@
 #         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 #         CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 #
-# No Cloudflare setup is needed per repo: `wrangler deploy` creates the Worker
-# on first run. The account needs a registered workers.dev subdomain and an API
-# token with Workers Scripts: Edit (which also covers the delete on teardown).
+# There are no `with:` inputs — package manager, build command, and output
+# directory are all detected. No Cloudflare setup is needed per repo either;
+# the first run creates the Worker.
+#
+# WHY ONE WORKER PER REPO, NOT ONE PER PR:
+# A Worker per PR puts every preview in a flat list with no grouping, and the
+# free plan caps an account at 100 Workers, which makes cleanup load-bearing.
+# One Worker per repo instead groups every preview under that repo in the
+# dashboard's Deployments tab, and each PR gets a stable alias URL that does
+# not change as commits are pushed.
+#
+# WHY THERE IS NO TEARDOWN JOB:
+# Preview aliases can only be created during a version upload, and Cloudflare
+# exposes no way to delete one — only the 1000 most recently deployed aliases
+# per Worker are retained, oldest evicted first. So a preview stays reachable
+# after its PR closes. That is a deliberate trade for the grouping above. If
+# previews must not be publicly readable, put Cloudflare Access in front of
+# Preview URLs at the account level rather than trying to delete them.
 name: Cloudflare Preview
 
 on:
   workflow_call:
     inputs:
-      output_dir:
-        description: Directory the build writes static assets to.
-        type: string
-        default: dist
-      build_command:
-        description: Build command. Empty runs `<package manager> run build`.
-        type: string
-        default: ""
       node_version:
         description: Node version to build with.
         type: string
@@ -44,25 +51,24 @@ on:
         default: "2026-08-01"
     secrets:
       CLOUDFLARE_API_TOKEN:
-        description: "Needs Workers Scripts: Edit — covers both deploy and delete."
+        description: "Needs Workers Scripts: Edit."
         required: true
       CLOUDFLARE_ACCOUNT_ID:
         required: true
 
-# Worker names allow only lowercase alphanumerics and hyphens, so repo names
-# containing dots (data.source.coop) are sanitized where this is used.
+# Credentials are deliberately NOT set here. A workflow-level env block puts
+# them in the environment of every step, including install and build, where any
+# postinstall script or transitive dependency could read a token that can edit
+# every Worker in the account. They are scoped to the wrangler step alone.
 env:
-  WORKER: ${{ github.event.repository.name }}-pr-${{ github.event.pull_request.number }}
-  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+  # Worker names allow only lowercase alphanumerics and hyphens; repo names
+  # containing dots (data.source.coop) are sanitized at point of use.
+  WORKER: ${{ github.event.repository.name }}
+  ALIAS: pr-${{ github.event.pull_request.number }}
 
 jobs:
   deploy:
-    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
-    # Only the deploy is cancellable — a superseded build is wasted work. The
-    # cleanup job deliberately has no concurrency group so a teardown is never
-    # cancelled by a later run.
     concurrency:
       group: preview-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -94,28 +100,108 @@ jobs:
 
       - run: ${{ steps.pm.outputs.install }}
 
+      # Marker to identify which directory the build actually wrote.
+      - run: touch "$RUNNER_TEMP/build-start"
+
       # BASE_PATH is deliberately left unset: previews are served from the root
       # of a workers.dev hostname, not a GitHub Pages repo subpath.
-      - run: ${{ inputs.build_command || format('{0} run build', steps.pm.outputs.manager) }}
+      - run: ${{ steps.pm.outputs.manager }} run build
+
+      # Detect the output directory rather than making every caller declare it
+      # (Vite writes dist/, SvelteKit adapter-static writes build/). Only
+      # directories whose index.html the build just wrote count, so a source
+      # directory that happens to match a candidate name is never selected.
+      - id: out
+        run: |
+          set -euo pipefail
+          found=""
+          for d in dist build out .output/public; do
+            if [ -f "$d/index.html" ] && [ "$d/index.html" -nt "$RUNNER_TEMP/build-start" ]; then
+              found="$found $d"
+            fi
+          done
+          found="$(echo $found | xargs || true)"
+          count=$(echo "$found" | wc -w | xargs)
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no build output found — looked for index.html in dist, build, out, .output/public"
+            exit 1
+          fi
+          if [ "$count" -gt 1 ]; then
+            echo "::error::ambiguous build output, matched: $found"
+            exit 1
+          fi
+          echo "dir=$found" >> "$GITHUB_OUTPUT"
+          echo "Build output: $found"
+
+      # Fail before deploying rather than shipping a preview that loads
+      # nothing. A site built for GitHub Pages with base=/<repo>/ emits asset
+      # paths that do not exist at a hostname root; the deploy would succeed
+      # and every asset would 404. Cheaper to catch here, by name, than to
+      # debug from a blank page.
+      - name: Assert build is root-relative
+        run: |
+          set -uo pipefail
+          out="${{ steps.out.outputs.dir }}"
+          bad=0
+          while IFS= read -r ref; do
+            [ -z "$ref" ] && continue
+            path="${ref%%\?*}"; path="${path%%#*}"
+            if [ ! -e "$out$path" ]; then
+              echo "::error::index.html references $ref but $out$path does not exist"
+              bad=1
+            fi
+          done < <(grep -oE '(src|href)="/[^"]*"' "$out/index.html" | sed -E 's/^(src|href)="//; s/"$//')
+          if [ "$bad" -ne 0 ]; then
+            echo "::error::This build is not root-relative, so the preview would load nothing. Previews serve from a hostname root — make the base path default to '/' and set it only in the GitHub Pages workflow (see zarr-viewer's BASE_PATH)."
+            exit 1
+          fi
 
       - id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          set -o pipefail
-          name="${WORKER//./-}"
-          # Explicit --name/--assets/--compatibility-date rather than the bare
-          # `wrangler deploy <dir>` form: that one only works interactively and
-          # is documented as unsupported in CI. Being explicit also stops
-          # wrangler's auto-config from generating a wrangler.jsonc mid-run.
-          npx wrangler@4 deploy \
-            --name "$name" \
-            --assets "./${{ inputs.output_dir }}" \
-            --compatibility-date "${{ inputs.compatibility_date }}" \
+          set -euo pipefail
+          worker="${WORKER//./-}"
+          # Alias and Worker joined by a dash form a DNS label, capped at 63.
+          if [ ${#ALIAS} -ge 60 ] || [ $(( ${#ALIAS} + 1 + ${#worker} )) -gt 63 ]; then
+            echo "::error::alias '$ALIAS' + worker '$worker' exceeds the 63-char DNS label limit"
+            exit 1
+          fi
+
+          # A generated config rather than CLI flags: --assets alone defaults
+          # not_found_handling to "none", which breaks SPA deep links. Written
+          # to the repo root so the relative assets directory resolves.
+          cat > wrangler.preview.jsonc <<EOF
+          {
+            "name": "$worker",
+            "compatibility_date": "${{ inputs.compatibility_date }}",
+            "assets": {
+              "directory": "./${{ steps.out.outputs.dir }}",
+              "not_found_handling": "single-page-application"
+            }
+          }
+          EOF
+
+          # `versions upload` fails if the Worker does not exist yet, so the
+          # very first run has to create it with `deploy`. Subsequent runs only
+          # upload versions, so the Worker's active deployment never changes.
+          if ! npx wrangler@4 versions list --config wrangler.preview.jsonc >/dev/null 2>&1; then
+            echo "Worker $worker does not exist yet — creating it."
+            npx wrangler@4 deploy --config wrangler.preview.jsonc
+          fi
+
+          npx wrangler@4 versions upload \
+            --config wrangler.preview.jsonc \
+            --preview-alias "$ALIAS" \
+            --message "PR #${{ github.event.pull_request.number }} ${{ github.head_ref }} @ $(echo "${{ github.sha }}" | cut -c1-8)" \
             2>&1 | tee "$RUNNER_TEMP/deploy.log"
-          # Read the URL back from what wrangler actually published instead of
+
+          # Read the alias URL back from what wrangler published rather than
           # rebuilding it from a subdomain we would have to hardcode.
-          url=$(grep -oE 'https://[A-Za-z0-9._-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -1)
+          url=$(grep -oE "https://${ALIAS}-${worker}\.[A-Za-z0-9._-]+\.workers\.dev" "$RUNNER_TEMP/deploy.log" | head -1)
           if [ -z "$url" ]; then
-            echo "::error::could not determine deploy URL from wrangler output"
+            echo "::error::could not determine the preview alias URL from wrangler output"
             exit 1
           fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
@@ -136,12 +222,5 @@ jobs:
             🚀 Preview deployed to ${{ steps.deploy.outputs.url }}
 
             * Commit: ${{ github.sha }}
-            * Worker: `${{ env.WORKER }}` — deleted automatically when this PR closes.
-
-  cleanup:
-    if: github.event.action == 'closed'
-    runs-on: ubuntu-latest
-    steps:
-      # Succeeds even if the Worker was never created (PR closed before a
-      # preview ever deployed), so closing a PR can't fail the check.
-      - run: npx wrangler@4 delete --name "${WORKER//./-}" --force || true
+            * This link is stable — it updates in place on every push.
+            * Previews are public and are not deleted when the PR closes.

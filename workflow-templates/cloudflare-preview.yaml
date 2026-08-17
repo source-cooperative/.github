@@ -2,20 +2,16 @@ name: Cloudflare Preview
 
 on:
   pull_request:
-    # `closed` is required — it is what triggers the teardown job in the shared
-    # workflow. Without it, preview Workers are never deleted.
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
 
 jobs:
   preview:
     uses: source-cooperative/.github/.github/workflows/cloudflare-preview.yml@main
-    with:
-      # `build` for SvelteKit (adapter-static), `dist` for Vite.
-      output_dir: dist
-      # Other optional inputs:
-      #   build_command: pnpm build   # default: <package manager> run build
-      #   node_version: "22"
-      #   compatibility_date: "2026-08-01"
+    # No `with:` needed — package manager, build command, and output directory
+    # are detected. Both inputs below are optional:
+    #   node_version: "22"
+    #   compatibility_date: "2026-08-01"
+    #
     # Granted here because a called workflow can only maintain or reduce the
     # caller's token permissions, never elevate them.
     permissions:

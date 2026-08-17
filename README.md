@@ -92,8 +92,9 @@ improvements there stay cheap to pull in.
 ## Cloudflare Preview
 
 [`cloudflare-preview.yml`](.github/workflows/cloudflare-preview.yml) builds a
-static site, publishes it as a per-PR Worker on a `*.workers.dev` URL, comments
-the link on the pull request, and **deletes that Worker when the PR closes**.
+static site and publishes it as a new *version* of one long-lived Worker per
+repo, reachable at a stable per-PR alias URL, and comments the link on the pull
+request.
 
 Add it by picking the "Cloudflare Preview" starter workflow under **Actions →
 New workflow**, or by copying this in:
@@ -104,15 +105,11 @@ name: Cloudflare Preview
 
 on:
   pull_request:
-    # `closed` is required — it is what triggers teardown. Without it, preview
-    # Workers are never deleted.
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
 
 jobs:
   preview:
     uses: source-cooperative/.github/.github/workflows/cloudflare-preview.yml@main
-    with:
-      output_dir: dist          # `build` for the SvelteKit viewers
     permissions:
       contents: read
       pull-requests: write
@@ -121,46 +118,85 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 ```
 
-Deploy and teardown live in one workflow deliberately. The per-PR Worker name
-is a contract between them; split across two workflows the convention gets
-defined twice, and when it drifts the failure is silent — teardown deletes a
-name that does not exist, exits clean, and orphaned Workers accumulate.
+That is the whole caller, and it is **identical for every repo** — there are no
+`with:` inputs. Package manager (pnpm vs npm), build command, and output
+directory (`dist` vs `build`) are all detected. Only `on:`, `permissions:`, and
+`secrets:` have to live in the caller, for the reasons given above.
+
+### One Worker per repo, not one per PR
+
+Each repo gets a single long-lived Worker named after it. Every PR publishes a
+new *version* of that Worker with a preview alias, so:
+
+- the dashboard groups all of a repo's previews under one entry, with history
+  in its **Deployments** tab, rather than scattering them across a flat list;
+- the PR link is stable — `pr-<n>-<repo>.<subdomain>.workers.dev` — and updates
+  in place as commits land;
+- the free plan's 100-Workers-per-account cap stops being reachable.
+
+### Previews are not torn down
+
+Preview aliases can only be created during a version upload, and Cloudflare
+exposes no way to delete one. Only the 1000 most recently deployed aliases per
+Worker are retained, oldest evicted first. **A preview therefore stays publicly
+reachable after its PR closes.**
+
+That is the deliberate cost of the grouping above. If previews must not be
+publicly readable, put [Cloudflare Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/)
+in front of Preview URLs at the account level — gating access is the control
+that actually exists, and it is stronger than deletion anyway.
 
 ### Inputs
 
-All optional, passed under `with:`:
+Both optional, and rarely needed:
 
-- `output_dir` (default `dist`) — directory the build writes static assets to.
-  The SvelteKit viewers use `build`.
-- `build_command` — defaults to `<package manager> run build`. The package
-  manager is detected from the lockfile, so callers with either `pnpm-lock.yaml`
-  or `package-lock.json` need not declare anything.
 - `node_version` (default `22`).
 - `compatibility_date` (default `2026-08-01`) — Workers runtime compatibility
   date for the preview Worker.
 
 ### Base paths
 
-Previews are served from the root of a `workers.dev` hostname, not a repo
-subpath. A site built for GitHub Pages with a hardcoded `base` of `/<repo>/`
-will deploy but load nothing — every asset 404s. Build root-relative for
-previews; if the repo also deploys to Pages, gate the subpath on an env var set
-only by the Pages workflow (see `zarr-viewer`'s `BASE_PATH`).
+Previews serve from the root of a `workers.dev` hostname, not a repo subpath.
+A site built for GitHub Pages with a hardcoded `base` of `/<repo>/` deploys
+fine and then loads nothing — every asset 404s, which reads as a broken preview
+rather than a config error.
+
+The workflow **fails the build before deploying** if the built `index.html`
+references root-relative assets that do not exist in the output directory, and
+names the offending path. To fix a repo: default the base to `/` and set the
+subpath only in the GitHub Pages workflow, the way `zarr-viewer` and
+`cog-viewer` do with `BASE_PATH`.
 
 ### Cloudflare setup
 
-**None per repo.** `wrangler deploy` creates the Worker on first run; there is
-nothing to pre-create in the dashboard. That is the advantage over Pages git
-integration, where connecting each repo is an interactive authorization that
-cannot be scripted — and which gives no teardown.
+**None per repo.** The first run creates the Worker; there is nothing to
+pre-create in the dashboard.
 
 Account-level, once:
 
 1. A registered `workers.dev` subdomain.
-2. `CLOUDFLARE_API_TOKEN` with **Workers Scripts: Edit** — covers both the
-   deploy and the delete on teardown.
+2. `CLOUDFLARE_API_TOKEN` with **Workers Scripts: Edit**.
 3. `CLOUDFLARE_ACCOUNT_ID`.
 
-Both belong at the org level so every repo can map them. Note that per-PR
-Workers count against the account's Worker limit; teardown is what keeps that
-bounded.
+### Blast radius
+
+**Use a Cloudflare account dedicated to previews — not the account that runs
+production.** Cloudflare API token permissions are account-level:
+`Workers Scripts: Edit` applies to every Worker in the account, there is no
+per-script scoping, and Edit includes delete. A preview token in the production
+account could delete `source-data-proxy`.
+
+A separate account is free and is the only hard boundary available. It also
+avoids two quieter failure modes: the account-wide 100-Worker cap being consumed
+by previews and blocking a production deploy, and `data.source.coop`'s own
+`*-pr-<n>` preview Workers being indistinguishable from ours by name.
+
+Beyond that: scope the org secrets to selected repositories rather than all, and
+never put the credentials in a workflow- or job-level `env:` block — that
+exposes them to `install` and `build`, where any postinstall script or
+transitive dependency can read them. This workflow sets them on the wrangler
+step alone.
+
+GitHub does not pass secrets to `pull_request` runs from forks, so an outside
+contributor's PR cannot read them. The exposure is to anyone with write access
+to a repo that can see the secret, and to that repo's dependency tree.
