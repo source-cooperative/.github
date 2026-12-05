@@ -14,36 +14,23 @@ This page describes how the pieces fit together. Setup and development instructi
 
 ## The system at a glance
 
-<!-- TODO: have someone who knows the flow verify the edges marked (?), and add the CLI's login / STS credential path. -->
-
 ```mermaid
 flowchart LR
-    user([Browser / CLI / S3 clients])
+    browser(["Browser<br/>people"])
+    tools(["Tools<br/>CLI · GDAL · DuckDB"])
 
-    subgraph Vercel
-        app["source.coop<br/>UI + API"]
-    end
+    app["<b>source.coop</b><br/>UI + metadata API<br/>on Vercel"]
+    proxy["<b>data.source.coop</b><br/>S3-like object storage API<br/>on Cloudflare"]
 
-    subgraph Cloudflare
-        proxy["data.source.coop<br/>data proxy"]
-    end
+    ddb[("DynamoDB<br/>metadata tables")]
+    storage[("Object storage<br/>AWS S3 · Azure · …")]
 
-    subgraph AWS
-        ddb[(DynamoDB<br/>accounts, data products, API keys)]
-        iam{{IAM roles}}
-    end
-
-    ory[Ory<br/>authentication]
-    storage[("Object storage<br/>(S3 and others)")]
-
-    user -->|web / API| app
-    user -->|S3 / HTTP| proxy
-    app <-->|login, sessions| ory
-    app --> ddb
-    app -->|"assumes scoped roles (?)"| iam
-    proxy -->|"authorizes requests (?)"| ddb
-    proxy --> storage
-    iam -.->|"grants access to (?)"| storage
+    browser -->|HTTPS| app
+    tools -->|S3 API| proxy
+    app -->|reads / writes| ddb
+    proxy -->|reads / writes| storage
+    proxy -.->|reads product metadata| app
+    app -.->|reads / writes objects| proxy
 ```
 
 ## Platform
